@@ -1,29 +1,79 @@
+---
+name: baca-link-x
+description: >-
+  Baca postingan, Artikel X (long-form), thread utuh, balasan/komentar publik,
+  dan profil X (Twitter) tanpa login atau API key. Gunakan saat user memberikan
+  tautan x.com / twitter.com / ID status, meminta merangkai thread, membaca
+  komentar, menerjemahkan tweet, atau saat pengambilan halaman x.com mentah
+  gagal / terkena dinding login. Selaras dengan pagar Jalur Baca (Anak tangga 2,
+  tanpa scraping HTML mentah, tanpa cookie, tanpa bypass verifikasi).
+---
+
 # Skill: Baca Link X (Twitter) — tanpa login / API key
 
-Konteks: x.com memblokir pengambilan langsung (402/403, dinding login). Jangan scrape x.com mentah. Gunakan endpoint embed publik. Ditemukan dari riset GitHub/Reddit/dev.to 25 Nov 2026 dan SUDAH DITES LANGSUNG dari mesin ini — ketiga jalur mengembalikan teks asli postingan.
+**Prinsip:** Jangan mengambil halaman `x.com` mentah (mengembalikan shell JS / 402 / 403 / dinding login). Gunakan endpoint embed dan mirror publik tanpa login, tanpa cookie, tanpa API key, dan tanpa teknik bypass verifikasi — selaras dengan **Jalur Baca (Anak tangga 2)**. Bila terkena HTTP 429 (batas laju), skrip langsung berhenti tanpa retry agresif.
 
-## Cara pakai (jalur utama)
+Semua skrip berada di direktori skill ini (`x_core.py`, `x_read.py`, `x_thread.py`) dan hanya memakai **stdlib Python** (tanpa `pip install`).
+
+## 1. Baca satu postingan (termasuk Artikel X, kutipan, polling, catatan komunitas, media)
+
 ```bash
-python3 ~/workspace/custom-skills/baca-link-x/x_read.py "<url x.com/twitter.com atau ID angka>"
+python3 x_read.py "<url x.com/twitter.com atau ID angka>"
 ```
 
-## Baca THREAD utuh (fitur dibangun sendiri 25 Nov 2026, menggantikan konektor x_thread pihak ketiga yang gagal lolos pemeriksaan keamanan)
+Opsi berguna:
+* `--translate id` — terjemahkan isi postingan ke Bahasa Indonesia (atau kode bahasa ISO lain, mis. `en`, `ja`) lewat fitur terjemahan FxTwitter.
+* `--json` — output JSON terstruktur (memuat `source`, `stats`, `media`, `article`, `quote`, `poll`, `community_note`, `possibly_truncated`, serta `error_code` saat gagal).
+* `--markdown` — output Markdown siap simpan ke catatan/Obsidian/dokumentasi.
+* Banyak URL sekaligus atau dari file:
+  ```bash
+  python3 x_read.py "<url1>" "<url2>"
+  python3 x_read.py --batch urls.txt
+  ```
+
+### Tangga fallback single-post (otomatis, 4 lapis)
+1. **`api.fxtwitter.com/{user}/status/{id}`** — JSON paling lengkap: teks verbatim, Artikel X (`article.content.blocks` diformat ke Markdown), tweet kutipan, polling, catatan komunitas, media + alt text, terjemahan native (`/{lang}`), serta deteksi otomatis potensi pemotongan `note_tweet` (`raw_text.display_text_range`).
+2. **`api.vxtwitter.com/{user}/status/{id}`** — cadangan JSON top-level (teks, media, kutipan, polling, catatan komunitas, artikel).
+3. **`cdn.syndication.twimg.com/tweet-result?id={id}&token=<base36>`** — endpoint embed resmi X dengan deteksi `TweetTombstone` (terhapus/privat/dibatasi usia). *(Catatan verifikasi Des 2026: endpoint ini saat ini sering mengembalikan HTTP 403 dari IP cloud, sehingga diposisikan sebagai cadangan ke-3.)*
+4. **`publish.twitter.com/oembed`** — endpoint oEmbed resmi X sebagai cadangan terakhir untuk teks, penulis, dan tanggal.
+
+## 2. Baca THREAD utuh (cepat + auto-chaining)
+
 ```bash
-python3 ~/workspace/custom-skills/baca-link-x/x_thread.py "<url salah satu postingan dalam thread>"
+python3 x_thread.py "<url salah satu postingan dalam thread atau ID>"
 ```
-Cara kerja: ambil postingan via syndication → telusuri ke atas mengikuti in_reply_to sampai akar → telusuri ke bawah dengan mengambil HTML halaman publik postingan terakhir (terbuka tanpa login, ~600 KB, memuat kandidat ID), verifikasi tiap kandidat via syndication, rangkai hanya balasan-diri penulis yang parent-nya cocok. DITES 25 Nov 2026: thread legendaris @naval "How to Get Rich" berhasil dirangkai utuh 41 postingan berurutan benar. Waktu proses ~1-2 menit untuk thread panjang (banyak panggilan syndication) — jalankan dengan yield_ms besar. Batas rantai 100 postingan.
-Script mengekstrak user + ID dari URL, lalu mencoba tangga fallback:
-1. **api.fxtwitter.com/{user}/status/{id}** — JSON lengkap: teks verbatim (termasuk postingan panjang), penulis, tanggal, like/RT/balasan, media (URL foto/video), tweet kutipan. Bila postingan hanya berisi link Artikel X (`x.com/i/article/...`), FxTwitter juga membuka isi artikel di `tweet.article.content.blocks`; `x_read.py` sudah mengekstrak blok teks artikel itu (dites 25 Nov 2026 pada artikel @satyaXBT “steal this skill”).
-2. **api.vxtwitter.com/{user}/status/{id}** — cadangan, bentuk JSON berbeda.
-3. **cdn.syndication.twimg.com/tweet-result?id={id}&token=x** — endpoint embed resmi X; token tidak divalidasi server (nilai apa pun jalan). Mengembalikan tombstone bila postingan dihapus/privat.
 
-## Batasan (jujur ke user bila kena)
-- Hanya postingan **publik**. Akun privat, postingan terhapus, dan konten dibatasi usia tidak bisa dibaca jalur mana pun tanpa login.
-- `x_read.py` membaca **satu postingan**; untuk thread utuh pakai `x_thread.py` (lihat di atas). Konektor komunitas `x_thread` (github.com/nyanshiba/muse-tan) TIDAK dipasang — gagal lolos pemeriksaan keamanan runtime 25 Nov 2026 dan user memilih fitur thread dibangun sendiri.
-- Timeline profil tidak tersedia tanpa login (endpoint timeline-profile syndication sudah mati untuk anonim). Alternatif rapuh: RSS Nitter (nitter.net/{handle}/rss) — sering 502, perlakukan sebagai bonus saja.
-- Media: yang didapat URL foto/video-nya; video bisa diunduh dari URL itu bila user minta.
+Opsi berguna:
+* `--markdown` atau `--json`
+* `--max-posts 100` (batas default 100 postingan)
+* `--replies 15` — sekalian tampilkan hingga N balasan publik pada postingan akar
 
-## Sumber metode
-- Skill GitHub: KevinGutowski/Skills `x-post-reader`; min9813/agent-forage `x-content-get`; IvandoNascimento/skills `read-link` (semua memakai fx/vx embed API).
-- Riset syndication: anishthite/didweship scout report (tweet-result masih hidup tanpa auth, token tidak divalidasi — Terence Eden, Apr 2025).
-- Artikel dev.to tentang x_thread untuk Muse (2026-11-08).
+**Cara kerja:**
+1. Jalur utama memakai `api.fxtwitter.com/2/thread/{id}` dengan **auto-chaining** otomatis ke ID tweet terakhir di setiap batch (mengatasi batas ~31 postingan per panggilan, sehingga thread panjang seperti thread 41 postingan `@naval` terangkai utuh dalam ~2 detik).
+2. Jika FxTwitter v2 bermasalah (bukan HTTP 429), otomatis turun ke jalur cadangan **VxTwitter** (menelusuri `replyingToID` ke atas hingga akar — dengan catatan jujur bahwa balasan di bawah URL awal mungkin belum tercakup).
+
+## 3. Baca balasan / komentar publik
+
+```bash
+python3 x_read.py "<url atau ID>" --replies 20
+# Lanjut ke halaman balasan berikutnya bila ada cursor:
+python3 x_read.py "<url atau ID>" --replies 20 --cursor "<cursor_token>"
+```
+
+Memakai `api.fxtwitter.com/2/conversation/{id}` (mendukung pagination cursor).
+
+## 4. Baca profil publik akun X
+
+```bash
+python3 x_read.py --user elonmusk
+```
+
+Memakai `api.fxtwitter.com/2/profile/{handle}`. *(Catatan jujur: sebagian akun mengembalikan 404 di mirror FxTwitter — bila gagal, laporkan apa adanya.)*
+
+## Batasan jujur (wajib disampaikan ke user bila terkena)
+
+* **Hanya postingan publik.** Akun privat, postingan terhapus, dan konten dibatasi usia tidak bisa dibaca jalur mana pun tanpa login.
+* **Potensi pemotongan `note_tweet`:** Untuk sebagian post Premium panjang, mirror FxTwitter bisa mengembalikan teks terpotong walau HTTP 200. Jika output memuat `[Peringatan]` / `"possibly_truncated": true`, beri tahu user sebelum mengutip teks tersebut sebagai utuh.
+* **Timeline profil & pencarian kata kunci:** Pada verifikasi Desember 2026, endpoint `/2/profile/<handle>/statuses` mengembalikan HTTP 500 dan `/2/search` mengembalikan HTTP 503 di mirror publik. Jangan janjikan pencarian kata kunci atau scraping timeline massal tanpa API resmi X (Anak tangga 1) atau izin/takeover user (Anak tangga 5–6 di `jalur-baca`).
+* **Media:** Skrip mengembalikan URL foto/video (beserta `altText` bila ada); tidak mengunduh berkas biner secara otomatis kecuali user meminta.
+* **HTTP 429:** Jika menerima `RATE_LIMITED`, hentikan dan laporkan ke user — jangan mengulang membabi buta.

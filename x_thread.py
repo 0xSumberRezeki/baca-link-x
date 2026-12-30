@@ -1,105 +1,135 @@
 #!/usr/bin/env python3
-"""Baca THREAD X (Twitter) publik dari satu URL — tanpa login/API key.
-Cara kerja (kode sendiri, endpoint publik):
-1. Ambil postingan via endpoint embed resmi X (cdn.syndication.twimg.com/tweet-result).
-2. Telusuri ke ATAS: ikuti in_reply_to sampai akar thread.
-3. Telusuri ke BAWAH: ambil HTML halaman publik postingan terakhir (terbuka tanpa login),
-   kumpulkan kandidat ID status di dalamnya, lalu verifikasi satu-satu via syndication —
-   hanya balasan-diri penulis yang parent-nya = postingan terakhir yang dirangkai.
-Pakai: python3 x_thread.py <url-x>
+"""Baca THREAD X (Twitter) publik utuh dari satu URL/ID — tanpa login/API key.
+
+Jalur utama: FxTwitter v2 `/2/thread/<id>` dengan auto-chaining ke tweet terakhir
+agar thread panjang (>31 postingan) tetap terangkai penuh dalam beberapa detik.
+Cadangan: telusuri rantai ke atas lewat VxTwitter (`replyingToID`) bila v2 bermasalah.
+
+Contoh pakai:
+  python3 x_thread.py "https://x.com/user/status/1234567890"
+  python3 x_thread.py "https://x.com/user/status/1234567890" --markdown
+  python3 x_thread.py "https://x.com/user/status/1234567890" --json
+  python3 x_thread.py "https://x.com/user/status/1234567890" --replies 15
 """
-import json, re, sys, urllib.request
 
-UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
-_cache = {}
+from __future__ import annotations
 
-def fetch_json(url):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+import argparse
+import json
+import sys
 
-def fetch_text(url):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return r.read().decode("utf-8", "replace")
+from x_core import (
+    FetchError,
+    format_replies_text,
+    format_thread_markdown,
+    format_thread_text,
+    read_replies,
+    read_thread,
+)
 
-def get_post(tid):
-    if tid in _cache:
-        return _cache[tid]
-    d = fetch_json(f"https://cdn.syndication.twimg.com/tweet-result?id={tid}&token=x")
-    if d.get("__typename") == "TweetTombstone":
-        _cache[tid] = None
-        return None
-    u = d.get("user", {})
-    p = {
-        "id": d.get("id_str", tid),
-        "text": d.get("text", ""),
-        "author": u.get("screen_name", "?"),
-        "author_id": u.get("id_str", ""),
-        "name": u.get("name", ""),
-        "parent": d.get("in_reply_to_status_id_str"),
-        "created": d.get("created_at", ""),
-        "likes": d.get("favorite_count", 0),
-    }
-    _cache[tid] = p
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="x_thread.py",
+        description="Rangkai thread X (Twitter) publik utuh dari satu URL atau ID.",
+    )
+    p.add_argument(
+        "ref",
+        nargs="?",
+        help="URL salah satu postingan dalam thread, atau ID angka.",
+    )
+    p.add_argument(
+        "--max-posts",
+        type=int,
+        default=100,
+        help="Batas maksimal postingan yang dirangkai (default: 100).",
+    )
+    p.add_argument(
+        "--max-hops",
+        type=int,
+        default=8,
+        help="Batas maksimal chaining request ke FxTwitter v2 (default: 8).",
+    )
+    p.add_argument(
+        "--replies",
+        type=int,
+        metavar="N",
+        help="Tambahkan hingga N balasan publik pada postingan akar.",
+    )
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="Keluarkan output JSON terstruktur.")
+    fmt.add_argument("--markdown", action="store_true", help="Keluarkan output format Markdown.")
+    p.add_argument(
+        "--timeout",
+        type=int,
+        default=20,
+        help="Batas waktu HTTP per permintaan dalam detik (default: 20).",
+    )
     return p
 
-def page_candidates(user, tid):
-    try:
-        html = fetch_text(f"https://x.com/{user}/status/{tid}")
-    except Exception:
-        return []
-    ids = re.findall(r"status/(\d{5,})", html)
-    seen, out = set(), []
-    for i in ids:
-        if i not in seen:
-            seen.add(i)
-            out.append(i)
-    return out
 
-def main():
-    m = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", sys.argv[1])
-    if not m:
-        print("URL tidak dikenali. Format: https://x.com/<user>/status/<id>")
-        return
-    start = get_post(m.group(2))
-    if not start:
-        print("Postingan tidak bisa dibaca (dihapus / privat / dibatasi usia).")
-        return
-    author_id = start["author_id"]
-    # Ke atas: sampai akar
-    chain = [start]
-    cur = start
-    while cur.get("parent") and len(chain) < 100:
-        parent = get_post(cur["parent"])
-        if not parent:
-            break
-        chain.insert(0, parent)
-        cur = parent
-    # Ke bawah: rangkai balasan-diri penulis
-    tail = chain[-1]
-    seen_ids = {p["id"] for p in chain}
-    for _ in range(100):
-        cands = sorted((c for c in page_candidates(tail["author"], tail["id"]) if c not in seen_ids), key=int)
-        nxt = None
-        for c in cands:
-            if int(c) < int(tail["id"]):
-                continue
-            p = get_post(c)
-            if p and p["parent"] == tail["id"] and p["author_id"] == author_id:
-                nxt = p
-                break
-        if not nxt:
-            break
-        chain.append(nxt)
-        seen_ids.add(nxt["id"])
-        tail = nxt
-    root = chain[0]
-    print(f"THREAD oleh {root['name']} (@{root['author']}) — {len(chain)} postingan")
-    print(f"Akar: https://x.com/{root['author']}/status/{root['id']} • {root['created']}")
-    print("=" * 60)
-    for i, p in enumerate(chain, 1):
-        print(f"\n[{i}] {p['text']}")
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.ref:
+        parser.print_help(sys.stderr)
+        return 2
+
+    try:
+        thread_data = read_thread(
+            args.ref,
+            max_posts=args.max_posts,
+            max_hops=args.max_hops,
+            timeout=args.timeout,
+        )
+        replies_data = None
+        if args.replies is not None and args.replies > 0:
+            try:
+                replies_data = read_replies(
+                    thread_data["root_id"],
+                    count=args.replies,
+                    timeout=args.timeout,
+                )
+            except FetchError as exc:
+                if exc.code == "RATE_LIMITED":
+                    raise
+                thread_data["replies_warning"] = exc.message
+
+        if args.json:
+            if replies_data is not None:
+                thread_data["replies"] = replies_data.get("replies") or []
+                thread_data["next_cursor"] = replies_data.get("next_cursor")
+            print(json.dumps(thread_data, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.markdown:
+            print(format_thread_markdown(thread_data))
+        else:
+            print(format_thread_text(thread_data))
+
+        if replies_data is not None:
+            print()
+            print(format_replies_text({"replies": replies_data["replies"], "total_in_page": replies_data["total_in_page"], "next_cursor": replies_data["next_cursor"]}))
+        return 0
+    except FetchError as exc:
+        if args.json:
+            print(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(f"Gagal [{exc.code}]: {exc.message}", file=sys.stderr)
+            if exc.details:
+                for item in exc.details:
+                    print(f"  - {item}", file=sys.stderr)
+        return 1
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

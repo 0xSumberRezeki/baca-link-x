@@ -1,86 +1,187 @@
 #!/usr/bin/env python3
-"""Baca isi postingan X (Twitter) publik dari URL/ID — tanpa login/API key.
-Tangga fallback: api.fxtwitter.com -> api.vxtwitter.com -> cdn.syndication.twimg.com
-Pakai: python3 x_read.py <url-x-atau-id>
+"""Baca isi postingan, balasan, atau profil X (Twitter) publik tanpa login/API key.
+
+Tangga fallback single-post:
+  1) api.fxtwitter.com  2) api.vxtwitter.com  3) cdn.syndication.twimg.com  4) publish.twitter.com/oembed
+
+Contoh pakai:
+  python3 x_read.py "https://x.com/user/status/1234567890"
+  python3 x_read.py "https://x.com/user/status/1234567890" --translate id
+  python3 x_read.py "https://x.com/user/status/1234567890" --replies 20
+  python3 x_read.py "https://x.com/user/status/1234567890" --json
+  python3 x_read.py "https://x.com/user/status/1234567890" --markdown
+  python3 x_read.py --user elonmusk
+  python3 x_read.py --batch urls.txt
 """
-import json, re, sys, urllib.request
 
-UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+from __future__ import annotations
 
-def fetch(url):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+import argparse
+import json
+import sys
+from pathlib import Path
 
-def parse(arg):
-    m = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", arg)
-    if m:
-        return m.group(1), m.group(2)
-    if arg.isdigit():
-        return "i", arg
-    return None, None
+from x_core import (
+    FetchError,
+    format_post_markdown,
+    format_post_text,
+    format_replies_text,
+    format_user_text,
+    read_batch,
+    read_post,
+    read_replies,
+    read_user,
+)
 
-def main():
-    user, tid = parse(sys.argv[1])
-    if not tid:
-        print("URL tidak dikenali. Format: https://x.com/<user>/status/<id>")
-        return
-    # 1) FxTwitter
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="x_read.py",
+        description="Baca postingan, balasan, atau profil X (Twitter) publik tanpa login/API key.",
+    )
+    p.add_argument(
+        "refs",
+        nargs="*",
+        help="Satu atau beberapa URL postingan X/Twitter atau ID angka.",
+    )
+    p.add_argument(
+        "--translate",
+        metavar="LANG",
+        help="Terjemahkan postingan via FxTwitter (contoh: id, en, ja).",
+    )
+    p.add_argument(
+        "--replies",
+        nargs="?",
+        const=20,
+        type=int,
+        metavar="N",
+        help="Baca postingan beserta hingga N balasan/komentar publik (default: 20).",
+    )
+    p.add_argument(
+        "--cursor",
+        help="Cursor halaman berikutnya untuk --replies.",
+    )
+    p.add_argument(
+        "--user",
+        metavar="HANDLE",
+        help="Baca profil publik akun X (contoh: elonmusk atau https://x.com/elonmusk).",
+    )
+    p.add_argument(
+        "--batch",
+        metavar="FILE",
+        help="Baca banyak URL/ID dari file (satu per baris; baris kosong dan # diabaikan).",
+    )
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="Keluarkan output JSON terstruktur.")
+    fmt.add_argument("--markdown", action="store_true", help="Keluarkan output format Markdown.")
+    p.add_argument(
+        "--timeout",
+        type=int,
+        default=20,
+        help="Batas waktu HTTP per permintaan dalam detik (default: 20).",
+    )
+    return p
+
+
+def _emit_error(exc: FetchError, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(f"Gagal [{exc.code}]: {exc.message}", file=sys.stderr)
+        if exc.details:
+            for item in exc.details:
+                print(f"  - {item}", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
     try:
-        d = fetch(f"https://api.fxtwitter.com/{user}/status/{tid}")
-        t = d.get("tweet")
-        if t:
-            a = t.get("author", {})
-            print(f"Penulis : {a.get('name')} (@{a.get('screen_name')})")
-            print(f"Tanggal : {t.get('created_at')}")
-            print(f"URL     : {t.get('url')}")
-            print(f"Like {t.get('likes')} • RT {t.get('retweets')} • Balasan {t.get('replies')}")
-            print(f"\n{t.get('text')}")
-            art = t.get("article")
-            if art:
-                print(f"\n[Artikel X: {art.get('title')}]")
-                blocks = ((art.get("content") or {}).get("blocks") or [])
-                for b in blocks:
-                    txt = (b.get("text") or "").strip()
-                    if txt:
-                        print(txt)
-            q = t.get("quote")
-            if q:
-                print(f"\n[Mengutip @{q['author']['screen_name']}]: {q.get('text')}")
-            media = (t.get("media") or {}).get("all") or []
-            for m in media:
-                print(f"[Media {m.get('type')}]: {m.get('url')}")
-            return
-    except Exception as e:
-        print(f"(fxtwitter gagal: {e})", file=sys.stderr)
-    # 2) VxTwitter
-    try:
-        d = fetch(f"https://api.vxtwitter.com/{user}/status/{tid}")
-        if d.get("text"):
-            print(f"Penulis : {d.get('user_name')} (@{d.get('user_screen_name')})")
-            print(f"Tanggal : {d.get('date')}")
-            print(f"URL     : {d.get('tweetURL')}")
-            print(f"Like {d.get('likes')} • RT {d.get('retweets')} • Balasan {d.get('replies')}")
-            print(f"\n{d.get('text')}")
-            for u in d.get("mediaURLs") or []:
-                print(f"[Media]: {u}")
-            return
-    except Exception as e:
-        print(f"(vxtwitter gagal: {e})", file=sys.stderr)
-    # 3) Syndication resmi (endpoint embed X)
-    try:
-        d = fetch(f"https://cdn.syndication.twimg.com/tweet-result?id={tid}&token=x")
-        if d.get("__typename") == "TweetTombstone":
-            print("Postingan tidak bisa dibaca: sudah dihapus / akun privat / dibatasi usia.")
-            return
-        u = d.get("user", {})
-        print(f"Penulis : {u.get('name')} (@{u.get('screen_name')})")
-        print(f"Tanggal : {d.get('created_at')}")
-        print(f"\n{d.get('text')}")
-        return
-    except Exception as e:
-        print(f"(syndication gagal: {e})", file=sys.stderr)
-    print("Semua jalur gagal. Coba lagi nanti atau minta user kirim screenshot/teksnya.")
+        # Mode 1: Profil user
+        if args.user:
+            data = read_user(args.user, timeout=args.timeout)
+            if args.json:
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+            else:
+                print(format_user_text(data))
+            return 0
+
+        # Mode 2: Batch dari file
+        if args.batch:
+            path = Path(args.batch)
+            if not path.is_file():
+                raise FetchError("FILE_NOT_FOUND", f"File batch tidak ditemukan: {args.batch}")
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            batch = read_batch(lines, translate=args.translate, timeout=args.timeout)
+            if args.json:
+                print(json.dumps(batch, ensure_ascii=False, indent=2))
+            else:
+                for idx, item in enumerate(batch["results"], 1):
+                    if idx > 1:
+                        print("\n" + "=" * 60 + "\n")
+                    if item.get("ok"):
+                        print(format_post_markdown(item) if args.markdown else format_post_text(item))
+                    else:
+                        print(f"[{item.get('input', idx)}] Gagal [{item.get('error_code')}]: {item.get('message')}")
+            return 0 if batch["ok"] else 1
+
+        if not args.refs:
+            parser.print_help(sys.stderr)
+            return 2
+
+        # Mode 3: Replies / komentar publik
+        if args.replies is not None:
+            if len(args.refs) > 1:
+                raise FetchError("INVALID_ARGS", "Mode --replies hanya menerima satu URL/ID postingan.")
+            conv = read_replies(
+                args.refs[0],
+                count=args.replies,
+                cursor=args.cursor,
+                timeout=args.timeout,
+            )
+            if args.json:
+                print(json.dumps(conv, ensure_ascii=False, indent=2))
+            else:
+                print(format_replies_text(conv))
+            return 0
+
+        # Mode 4: Banyak URL langsung di argumen
+        if len(args.refs) > 1:
+            batch = read_batch(args.refs, translate=args.translate, timeout=args.timeout)
+            if args.json:
+                print(json.dumps(batch, ensure_ascii=False, indent=2))
+            else:
+                for idx, item in enumerate(batch["results"], 1):
+                    if idx > 1:
+                        print("\n" + "=" * 60 + "\n")
+                    if item.get("ok"):
+                        print(format_post_markdown(item) if args.markdown else format_post_text(item))
+                    else:
+                        print(f"[{item.get('input', idx)}] Gagal [{item.get('error_code')}]: {item.get('message')}")
+            return 0 if batch["ok"] else 1
+
+        # Mode 5 (default): Satu postingan
+        post = read_post(args.refs[0], translate=args.translate, timeout=args.timeout)
+        if args.json:
+            print(json.dumps(post, ensure_ascii=False, indent=2))
+        elif args.markdown:
+            print(format_post_markdown(post))
+        else:
+            print(format_post_text(post))
+        return 0
+    except FetchError as exc:
+        return _emit_error(exc, as_json=args.json)
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
