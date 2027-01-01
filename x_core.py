@@ -13,6 +13,7 @@ import http.client
 import json
 import math
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -39,6 +40,7 @@ BARE_ID_RE = re.compile(r"^\d{5,25}$")
 HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,20}$")
 LANG_RE = re.compile(r"^[a-z]{2}(?:-[A-Za-z]{2,4})?$")
 TCO_ONLY_RE = re.compile(r"^\s*(?:https?://t\.co/[A-Za-z0-9]+\s*)+$")
+CURSOR_RE = re.compile(r"[A-Za-z0-9_\-=+/%.:]{1,512}")
 
 
 @dataclass
@@ -93,6 +95,16 @@ def _valid_id_or_none(value: Any) -> str | None:
     """ID chaining hanya bila lolos BARE_ID_RE; selain itu None (berhenti)."""
     candidate = _id_str(value)
     return candidate if BARE_ID_RE.match(candidate) else None
+
+
+def _sanitize_cursor(value: Any) -> str | None:
+    """Cursor pagination hanya bila charset aman shell/URL; selain itu None.
+
+    Cursor berasal dari JSON mirror pihak ketiga dan akan disalin agen ke
+    perintah shell, jadi karakter seperti $ ` ' " spasi wajib ditolak.
+    """
+    candidate = _s(value)
+    return candidate if candidate and CURSOR_RE.fullmatch(candidate) else None
 
 
 def parse_ref(value: str) -> tuple[str | None, str | None]:
@@ -160,7 +172,34 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-def fetch_json(url: str, timeout: int = 20) -> dict[str, Any]:
+def fetch_json(url: str, timeout: float = 20) -> dict[str, Any]:
+    """Ambil JSON dengan tenggat total tuntas, termasuk DNS/header/baca lambat.
+
+    Fetch dijalankan di thread daemon dan di-join selama `timeout` detik;
+    server slow-drip tidak bisa menahan pemanggil melewati tenggat.
+    """
+    if timeout is None or timeout <= 0:
+        raise FetchError("NETWORK_ERROR", f"Timeout tidak valid: {timeout!r}")
+    result: dict[str, Any] = {}
+    error: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            result.update(_fetch_json_once(url, timeout=timeout))
+        except BaseException as exc:  # noqa: BLE001 — diteruskan ke thread pemanggil
+            error.append(exc)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise FetchError("TIMEOUT", f"Tenggat total {timeout} detik terlampaui.")
+    if error:
+        raise error[0]
+    return result
+
+
+def _fetch_json_once(url: str, timeout: float = 20) -> dict[str, Any]:
     """Ambil JSON dari endpoint publik; lempar FetchError untuk HTTP/jaringan.
 
     Pagar P0: redirect ditolak semua, respons dibaca per potongan dengan
@@ -181,7 +220,8 @@ def fetch_json(url: str, timeout: int = 20) -> dict[str, Any]:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise FetchError("NETWORK_ERROR", f"Tenggat total {timeout} detik terlampaui.")
-                chunk = resp.read(65536)
+                read1 = getattr(resp, "read1", None)
+                chunk = read1(min(65536, MAX_BYTES + 1 - total)) if callable(read1) else resp.read(min(65536, MAX_BYTES + 1 - total))
                 if not chunk:
                     break
                 total += len(chunk)
@@ -220,7 +260,7 @@ def fetch_json(url: str, timeout: int = 20) -> dict[str, Any]:
             f"HTTP {exc.code} dari {urllib.parse.urlparse(url).netloc}.",
             status_code=exc.code,
         ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException) as exc:
         raise FetchError("NETWORK_ERROR", f"Gagal koneksi: {exc}") from exc
 
 
@@ -895,6 +935,8 @@ def read_replies(
             "URL/ID tidak dikenali. Gunakan format https://x.com/<user>/status/<id> atau ID angka.",
         )
 
+    if cursor is not None and _sanitize_cursor(cursor) is None:
+        raise FetchError("INVALID_CURSOR", "Cursor tidak valid: hanya [A-Za-z0-9_-=+/%.:] maks 512 karakter.")
     url = f"{FX_V2}/conversation/{tid}"
     if cursor:
         url += "?" + urllib.parse.urlencode({"cursor": cursor})
@@ -921,7 +963,7 @@ def read_replies(
         "thread": thread_items,
         "replies": limited_replies,
         "total_in_page": len(raw_replies),
-        "next_cursor": cur_obj.get("bottom"),
+        "next_cursor": _sanitize_cursor(cur_obj.get("bottom")),
     }
 
 
@@ -1205,8 +1247,9 @@ def format_replies_text(conv: dict[str, Any]) -> str:
         meta = f" [{st}]" if st else ""
         lines.append(f"\n[{idx}] @{a.get('screen_name') or '?'} ({r.get('created_at') or '-'}){meta}")
         lines.append(f"    {r.get('text') or '(tanpa teks)'}")
-    if conv.get("next_cursor"):
-        lines.append(f"\n(Masih ada balasan berikutnya — pakai: --cursor {conv['next_cursor']})")
+    safe_cursor = _sanitize_cursor(conv.get("next_cursor"))
+    if safe_cursor:
+        lines.append(f"\n(Masih ada balasan berikutnya — pakai: --cursor '{safe_cursor}')")
     return "\n".join(lines)
 
 
