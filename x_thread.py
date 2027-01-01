@@ -129,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
                 for item in exc.details:
                     print(f"  - {item}", file=sys.stderr)
         return 1
-    except Exception as exc:  # catch-all: --json harus selalu JSON valid
+    except Exception as exc:  # noqa: BLE001 — catch-all disengaja: --json harus selalu JSON valid
         err = FetchError("INTERNAL_ERROR", f"Galat internal: {type(exc).__name__}: {exc}")
         if args.json:
             print(json.dumps(err.to_dict(), ensure_ascii=False, indent=2))
