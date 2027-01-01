@@ -9,6 +9,7 @@ Prinsip (selaras dengan Jalur Baca — Anak tangga 2):
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import math
 import re
@@ -26,6 +27,7 @@ FX_V2 = "https://api.fxtwitter.com/2"
 VX_V1 = "https://api.vxtwitter.com"
 SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result"
 OEMBED_URL = "https://publish.twitter.com/oembed"
+MAX_BYTES = 2 * 1024 * 1024  # batas ukuran respons JSON (2 MiB)
 
 TWEET_URL_RE = re.compile(
     r"(?:https?://)?(?:(?:www|mobile|m)\.)?"
@@ -64,9 +66,38 @@ class FetchError(Exception):
         return out
 
 
+
+def _s(value: Any) -> str:
+    """String apa adanya; tipe lain (int/list/dict/None dari mirror) menjadi ""."""
+    return value if isinstance(value, str) else ""
+
+
+def _l(value: Any) -> list[Any]:
+    """List apa adanya; tipe lain menjadi [] (string tidak diiterasi per karakter)."""
+    return value if isinstance(value, list) else []
+
+
+def _d(value: Any) -> dict[str, Any]:
+    """Dict apa adanya; tipe lain menjadi {}."""
+    return value if isinstance(value, dict) else {}
+
+
+def _id_str(value: Any) -> str:
+    """ID sebagai string hanya dari str/int; tipe lain menjadi ""."""
+    if isinstance(value, bool):
+        return ""
+    return str(value) if isinstance(value, (str, int)) else ""
+
+
+def _valid_id_or_none(value: Any) -> str | None:
+    """ID chaining hanya bila lolos BARE_ID_RE; selain itu None (berhenti)."""
+    candidate = _id_str(value)
+    return candidate if BARE_ID_RE.match(candidate) else None
+
+
 def parse_ref(value: str) -> tuple[str | None, str | None]:
     """Ekstrak (handle, tweet_id) dari URL X/Twitter/mirror atau ID angka murni."""
-    cleaned = (value or "").strip()
+    cleaned = _s(value).strip()
     if not cleaned:
         return None, None
     m = TWEET_URL_RE.search(cleaned)
@@ -79,7 +110,7 @@ def parse_ref(value: str) -> tuple[str | None, str | None]:
 
 def parse_handle(value: str) -> str | None:
     """Normalisasi handle X dari '@user', 'user', atau 'https://x.com/user'."""
-    cleaned = (value or "").strip()
+    cleaned = _s(value).strip()
     if not cleaned:
         return None
     m = re.search(
@@ -117,20 +148,61 @@ def calc_syndication_token(tweet_id: str) -> str:
     return (whole + "".join(frac)).replace("0", "").replace(".", "") or "x"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Tolak SEMUA redirect (keputusan keamanan P0): mirror tidak boleh
+    mengalihkan agen ke host/skema lain, termasuk alamat internal."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        raise FetchError(
+            "UNSAFE_REDIRECT",
+            f"Redirect HTTP {code} ke {urllib.parse.urlparse(newurl).netloc or newurl!r} ditolak.",
+            status_code=code,
+        )
+
+
 def fetch_json(url: str, timeout: int = 20) -> dict[str, Any]:
-    """Ambil JSON dari endpoint publik; lempar FetchError untuk HTTP/jaringan."""
+    """Ambil JSON dari endpoint publik; lempar FetchError untuk HTTP/jaringan.
+
+    Pagar P0: redirect ditolak semua, respons dibaca per potongan dengan
+    batas MAX_BYTES dan tenggat total `timeout` detik (bukan hanya per
+    operasi socket), galat HTTP/JSON bersarang menjadi FetchError.
+    """
     req = urllib.request.Request(
         url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    deadline = time.monotonic() + timeout
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
+        with opener.open(req, timeout=timeout) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FetchError("NETWORK_ERROR", f"Tenggat total {timeout} detik terlampaui.")
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BYTES:
+                    raise FetchError(
+                        "INVALID_RESPONSE",
+                        f"Respons melebihi batas {MAX_BYTES} byte.",
+                    )
+                chunks.append(chunk)
+            raw = b"".join(chunks).decode("utf-8", "replace")
+        try:
             data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise FetchError("INVALID_RESPONSE", "Respons bukan objek JSON.")
-            return data
+        except (ValueError, RecursionError) as exc:
+            raise FetchError("INVALID_RESPONSE", f"JSON tidak valid: {exc}") from exc
+        if not isinstance(data, dict):
+            raise FetchError("INVALID_RESPONSE", "Respons bukan objek JSON.")
+        return data
+    except FetchError:
+        raise
     except urllib.error.HTTPError as exc:
+        exc.close()
         if exc.code == 429:
             raise FetchError(
                 "RATE_LIMITED",
@@ -148,22 +220,20 @@ def fetch_json(url: str, timeout: int = 20) -> dict[str, Any]:
             f"HTTP {exc.code} dari {urllib.parse.urlparse(url).netloc}.",
             status_code=exc.code,
         ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise FetchError("NETWORK_ERROR", f"Gagal koneksi: {exc}") from exc
-    except ValueError as exc:
-        raise FetchError("INVALID_RESPONSE", f"JSON tidak valid: {exc}") from exc
 
 
 def _extract_article(article: dict[str, Any] | None) -> dict[str, Any] | None:
     """Konversi objek Artikel X (FxTwitter / VxTwitter) menjadi judul + body Markdown bersih."""
     if not isinstance(article, dict):
         return None
-    title = (article.get("title") or "").strip()
+    title = _s(article.get("title")).strip()
     content = article.get("content")
     blocks: list[dict[str, Any]] = []
     entity_map: dict[str, Any] = {}
     if isinstance(content, dict):
-        blocks = content.get("blocks") or []
+        blocks = _l(content.get("blocks"))
         raw_map = content.get("entityMap") or {}
         if isinstance(raw_map, dict):
             entity_map = raw_map
@@ -175,25 +245,25 @@ def _extract_article(article: dict[str, Any] | None) -> dict[str, Any] | None:
     for block in blocks:
         if not isinstance(block, dict):
             continue
-        btype = (block.get("type") or "unstyled").lower()
-        text = (block.get("text") or "").strip()
+        btype = (_s(block.get("type")) or "unstyled").lower()
+        text = _s(block.get("text")).strip()
         if not text:
             ordered_idx = 0
             continue
 
         # Kumpulkan tautan dari entityRanges jika tersedia
         extra_links: list[str] = []
-        for er in block.get("entityRanges") or []:
+        for er in _l(block.get("entityRanges")):
             if not isinstance(er, dict):
                 continue
             key = str(er.get("key", ""))
             ent = entity_map.get(key)
             if isinstance(ent, dict):
-                ent_data = ent.get("data") or ent.get("value", {}).get("data") or {}
+                ent_data = _d(ent.get("data")) or _d(_d(ent.get("value")).get("data"))
                 if isinstance(ent_data, dict):
-                    href = ent_data.get("url") or ent_data.get("href")
+                    href = _s(ent_data.get("url")) or _s(ent_data.get("href"))
                     if href and href not in text and href not in extra_links:
-                        extra_links.append(str(href))
+                        extra_links.append(href)
 
         if btype == "ordered-list-item":
             ordered_idx += 1
@@ -223,7 +293,7 @@ def _extract_article(article: dict[str, Any] | None) -> dict[str, Any] | None:
 
     body = "\n\n".join(lines).strip()
     if not body:
-        preview = (article.get("preview_text") or "").strip()
+        preview = _s(article.get("preview_text")).strip()
         body = preview
 
     if not title and not body:
@@ -236,10 +306,10 @@ def _extract_article(article: dict[str, Any] | None) -> dict[str, Any] | None:
 
 def _detect_truncation(tweet: dict[str, Any]) -> tuple[bool, str | None]:
     """Deteksi apakah teks panjang (note_tweet) kemungkinan terpotong diam-diam oleh mirror."""
-    text = (tweet.get("text") or "").strip()
+    text = _s(tweet.get("text")).strip()
     raw_text = tweet.get("raw_text")
     if isinstance(raw_text, dict):
-        full_raw = raw_text.get("text") or ""
+        full_raw = _s(raw_text.get("text"))
         disp = raw_text.get("display_text_range")
         if (
             isinstance(disp, list)
@@ -275,15 +345,15 @@ def _extract_fx_media(media_obj: Any) -> list[dict[str, str]]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        url = item.get("url") or ""
+        url = _s(item.get("url"))
         if not url or url in seen:
             continue
         seen.add(url)
         entry: dict[str, str] = {
-            "type": str(item.get("type") or "media"),
-            "url": str(url),
+            "type": _s(item.get("type")) or "media",
+            "url": url,
         }
-        alt = (item.get("altText") or item.get("alt_text") or "").strip()
+        alt = (_s(item.get("altText")) or _s(item.get("alt_text"))).strip()
         if alt:
             entry["alt"] = alt
         out.append(entry)
@@ -294,19 +364,19 @@ def _extract_poll(poll_obj: Any) -> dict[str, Any] | None:
     """Normalisasi polling dari FxTwitter atau VxTwitter."""
     if not isinstance(poll_obj, dict):
         return None
-    raw_choices = poll_obj.get("choices") or poll_obj.get("options") or []
+    raw_choices = _l(poll_obj.get("choices")) or _l(poll_obj.get("options"))
     if not isinstance(raw_choices, list) or not raw_choices:
         return None
     choices: list[dict[str, Any]] = []
     for ch in raw_choices:
         if not isinstance(ch, dict):
             continue
-        label = ch.get("label") or ch.get("text") or ""
+        label = _s(ch.get("label")) or _s(ch.get("text"))
         if not label:
             continue
         choices.append(
             {
-                "label": str(label),
+                "label": label,
                 "votes": ch.get("count") if ch.get("count") is not None else ch.get("votes"),
                 "percentage": ch.get("percentage"),
             }
@@ -323,9 +393,9 @@ def _extract_poll(poll_obj: Any) -> dict[str, Any] | None:
 def normalize_fx_post(t: dict[str, Any], source: str = "fxtwitter") -> dict[str, Any]:
     """Normalisasi objek tweet FxTwitter (v1 maupun v2) ke skema terpadu."""
     author = t.get("author") if isinstance(t.get("author"), dict) else {}
-    screen_name = author.get("screen_name") or ""
-    tid = str(t.get("id") or "")
-    url = t.get("url") or (f"https://x.com/{screen_name or 'i'}/status/{tid}" if tid else "")
+    screen_name = _s(author.get("screen_name"))
+    tid = _id_str(t.get("id"))
+    url = _s(t.get("url")) or (f"https://x.com/{screen_name or 'i'}/status/{tid}" if tid else "")
 
     retweets = t.get("retweets") if t.get("retweets") is not None else t.get("reposts")
     truncated, trunc_reason = _detect_truncation(t)
@@ -335,18 +405,18 @@ def normalize_fx_post(t: dict[str, Any], source: str = "fxtwitter") -> dict[str,
     if isinstance(q, dict):
         qa = q.get("author") if isinstance(q.get("author"), dict) else {}
         quote_out = {
-            "id": str(q.get("id") or ""),
-            "url": q.get("url") or "",
-            "author_name": qa.get("name") or "",
-            "author_handle": qa.get("screen_name") or "?",
-            "text": (q.get("text") or "").strip(),
+            "id": _id_str(q.get("id")),
+            "url": _s(q.get("url")),
+            "author_name": _s(qa.get("name")),
+            "author_handle": _s(qa.get("screen_name")) or "?",
+            "text": _s(q.get("text")).strip(),
             "media": _extract_fx_media(q.get("media")),
         }
 
     comm_note = None
     cn = t.get("community_note")
     if isinstance(cn, dict) and cn.get("text"):
-        comm_note = str(cn["text"]).strip()
+        comm_note = _s(cn["text"]).strip()
     elif isinstance(cn, str) and cn.strip():
         comm_note = cn.strip()
 
@@ -354,7 +424,7 @@ def normalize_fx_post(t: dict[str, Any], source: str = "fxtwitter") -> dict[str,
     tr = t.get("translation")
     if isinstance(tr, dict) and tr.get("text"):
         translation_out = {
-            "text": str(tr["text"]).strip(),
+            "text": _s(tr["text"]).strip(),
             "source_lang": tr.get("source_lang"),
             "target_lang": tr.get("target_lang"),
             "provider": tr.get("provider"),
@@ -366,13 +436,13 @@ def normalize_fx_post(t: dict[str, Any], source: str = "fxtwitter") -> dict[str,
         "id": tid,
         "url": url,
         "author": {
-            "name": author.get("name") or "",
+            "name": _s(author.get("name")),
             "screen_name": screen_name,
             "followers": author.get("followers"),
         },
-        "created_at": t.get("created_at") or "",
+        "created_at": _s(t.get("created_at")),
         "lang": t.get("lang"),
-        "text": (t.get("text") or "").strip(),
+        "text": _s(t.get("text")).strip(),
         "stats": {
             "likes": t.get("likes"),
             "retweets": retweets,
@@ -387,8 +457,8 @@ def normalize_fx_post(t: dict[str, Any], source: str = "fxtwitter") -> dict[str,
         "poll": _extract_poll(t.get("poll")),
         "community_note": comm_note,
         "translation": translation_out,
-        "replying_to": t.get("replying_to"),
-        "replying_to_status": t.get("replying_to_status"),
+        "replying_to": _s(t.get("replying_to")) or None,
+        "replying_to_status": _valid_id_or_none(t.get("replying_to_status")),
         "possibly_truncated": truncated,
         "truncation_reason": trunc_reason,
     }
@@ -398,56 +468,57 @@ def normalize_vx_post(d: dict[str, Any]) -> dict[str, Any]:
     """Normalisasi objek tweet VxTwitter (field top-level, bukan dibungkus key 'tweet')."""
     media: list[dict[str, str]] = []
     seen_urls: set[str] = set()
-    for item in d.get("media_extended") or []:
+    for item in _l(d.get("media_extended")):
         if not isinstance(item, dict):
             continue
-        murl = item.get("url") or ""
+        murl = _s(item.get("url"))
         if murl and murl not in seen_urls:
             seen_urls.add(murl)
-            entry = {"type": str(item.get("type") or "media"), "url": str(murl)}
-            alt = (item.get("altText") or "").strip()
+            entry = {"type": _s(item.get("type")) or "media", "url": murl}
+            alt = _s(item.get("altText")).strip()
             if alt:
                 entry["alt"] = alt
             media.append(entry)
-    for murl in d.get("mediaURLs") or []:
+    for raw_murl in _l(d.get("mediaURLs")):
+        murl = _s(raw_murl)
         if murl and murl not in seen_urls:
             seen_urls.add(murl)
-            media.append({"type": "media", "url": str(murl)})
+            media.append({"type": "media", "url": murl})
 
     quote_out = None
     qrt = d.get("qrt")
     if isinstance(qrt, dict):
         quote_out = {
-            "id": str(qrt.get("tweetID") or ""),
-            "url": qrt.get("tweetURL") or d.get("qrtURL") or "",
-            "author_name": qrt.get("user_name") or "",
-            "author_handle": qrt.get("user_screen_name") or "?",
-            "text": (qrt.get("text") or "").strip(),
+            "id": _id_str(qrt.get("tweetID")),
+            "url": _s(qrt.get("tweetURL")) or _s(d.get("qrtURL")),
+            "author_name": _s(qrt.get("user_name")),
+            "author_handle": _s(qrt.get("user_screen_name")) or "?",
+            "text": _s(qrt.get("text")).strip(),
             "media": [],
         }
 
     comm_note = None
     cn = d.get("communityNote")
     if isinstance(cn, dict) and cn.get("text"):
-        comm_note = str(cn["text"]).strip()
+        comm_note = _s(cn["text"]).strip()
     elif isinstance(cn, str) and cn.strip():
         comm_note = cn.strip()
 
-    tid = str(d.get("tweetID") or "")
-    handle = d.get("user_screen_name") or ""
+    tid = _id_str(d.get("tweetID"))
+    handle = _s(d.get("user_screen_name"))
     return {
         "ok": True,
         "source": "vxtwitter",
         "id": tid,
-        "url": d.get("tweetURL") or (f"https://x.com/{handle or 'i'}/status/{tid}" if tid else ""),
+        "url": _s(d.get("tweetURL")) or (f"https://x.com/{handle or 'i'}/status/{tid}" if tid else ""),
         "author": {
-            "name": d.get("user_name") or "",
+            "name": _s(d.get("user_name")),
             "screen_name": handle,
             "followers": None,
         },
-        "created_at": d.get("date") or "",
+        "created_at": _s(d.get("date")),
         "lang": d.get("lang"),
-        "text": (d.get("text") or "").strip(),
+        "text": _s(d.get("text")).strip(),
         "stats": {
             "likes": d.get("likes"),
             "retweets": d.get("retweets"),
@@ -462,8 +533,8 @@ def normalize_vx_post(d: dict[str, Any]) -> dict[str, Any]:
         "poll": _extract_poll(d.get("pollData")),
         "community_note": comm_note,
         "translation": None,
-        "replying_to": d.get("replyingTo"),
-        "replying_to_status": str(d["replyingToID"]) if d.get("replyingToID") else None,
+        "replying_to": _s(d.get("replyingTo")) or None,
+        "replying_to_status": _valid_id_or_none(d.get("replyingToID")),
         "possibly_truncated": False,
         "truncation_reason": None,
     }
@@ -472,25 +543,25 @@ def normalize_vx_post(d: dict[str, Any]) -> dict[str, Any]:
 def normalize_syndication_post(d: dict[str, Any], tid: str) -> dict[str, Any]:
     """Normalisasi objek tweet dari endpoint syndication resmi X."""
     u = d.get("user") if isinstance(d.get("user"), dict) else {}
-    handle = u.get("screen_name") or ""
-    post_id = str(d.get("id_str") or tid)
+    handle = _s(u.get("screen_name"))
+    post_id = _id_str(d.get("id_str")) or tid
     media: list[dict[str, str]] = []
-    for ph in d.get("photos") or []:
-        if isinstance(ph, dict) and ph.get("url"):
-            media.append({"type": "photo", "url": str(ph["url"])})
+    for ph in _l(d.get("photos")):
+        if isinstance(ph, dict) and _s(ph.get("url")):
+            media.append({"type": "photo", "url": _s(ph["url"])})
     return {
         "ok": True,
         "source": "syndication",
         "id": post_id,
         "url": f"https://x.com/{handle or 'i'}/status/{post_id}",
         "author": {
-            "name": u.get("name") or "",
+            "name": _s(u.get("name")),
             "screen_name": handle,
             "followers": u.get("followers_count"),
         },
-        "created_at": d.get("created_at") or "",
+        "created_at": _s(d.get("created_at")),
         "lang": d.get("lang"),
-        "text": (d.get("full_text") or d.get("text") or "").strip(),
+        "text": (_s(d.get("full_text")) or _s(d.get("text"))).strip(),
         "stats": {
             "likes": d.get("favorite_count"),
             "retweets": d.get("retweet_count"),
@@ -505,8 +576,8 @@ def normalize_syndication_post(d: dict[str, Any], tid: str) -> dict[str, Any]:
         "poll": None,
         "community_note": None,
         "translation": None,
-        "replying_to": d.get("in_reply_to_screen_name"),
-        "replying_to_status": d.get("in_reply_to_status_id_str"),
+        "replying_to": _s(d.get("in_reply_to_screen_name")) or None,
+        "replying_to_status": _valid_id_or_none(d.get("in_reply_to_status_id_str")),
         "possibly_truncated": False,
         "truncation_reason": None,
     }
@@ -563,16 +634,16 @@ class _OEmbedParagraphParser(HTMLParser):
 def normalize_oembed_post(d: dict[str, Any], user: str, tid: str) -> dict[str, Any]:
     """Normalisasi respons dari publish.twitter.com/oembed."""
     parser = _OEmbedParagraphParser()
-    parser.feed(d.get("html") or "")
-    author_url = d.get("author_url") or ""
+    parser.feed(_s(d.get("html")))
+    author_url = _s(d.get("author_url"))
     handle = parse_handle(author_url) or (user if user != "i" else "")
     return {
         "ok": True,
         "source": "oembed",
         "id": tid,
-        "url": d.get("url") or f"https://x.com/{handle or 'i'}/status/{tid}",
+        "url": _s(d.get("url")) or f"https://x.com/{handle or 'i'}/status/{tid}",
         "author": {
-            "name": d.get("author_name") or "",
+            "name": _s(d.get("author_name")),
             "screen_name": handle,
             "followers": None,
         },
@@ -724,7 +795,7 @@ def read_thread(
             queried_ids.add(cur_id)
             hops += 1
             d = fetch_json(f"{FX_V2}/thread/{cur_id}", timeout=timeout)
-            raw_list = d.get("thread") or []
+            raw_list = _l(d.get("thread"))
             if not raw_list and isinstance(d.get("status"), dict):
                 raw_list = [d["status"]]
             if not raw_list:
@@ -737,8 +808,14 @@ def read_thread(
                 posts = posts[:max_posts]
                 break
 
+            if not posts:
+                break
             tail_id = posts[-1]["id"]
-            if tail_id in queried_ids or (hops > 1 and len(posts) == prev_len):
+            if (
+                not BARE_ID_RE.match(_s(tail_id))
+                or tail_id in queried_ids
+                or (hops > 1 and len(posts) == prev_len)
+            ):
                 break
             cur_id = tail_id
 
@@ -774,7 +851,7 @@ def read_thread(
             post = normalize_vx_post(d)
             chain.insert(0, post)
             parent_id = post.get("replying_to_status")
-            if not parent_id:
+            if not parent_id or not BARE_ID_RE.match(_s(parent_id)):
                 break
             cur_id = parent_id
         if chain:
@@ -827,12 +904,12 @@ def read_replies(
     root = normalize_fx_post(status, source="fxtwitter_v2") if isinstance(status, dict) else None
     thread_items = [
         normalize_fx_post(s, source="fxtwitter_v2")
-        for s in (d.get("thread") or [])
+        for s in _l(d.get("thread"))
         if isinstance(s, dict)
     ]
     raw_replies = [
         normalize_fx_post(s, source="fxtwitter_v2")
-        for s in (d.get("replies") or [])
+        for s in _l(d.get("replies"))
         if isinstance(s, dict)
     ]
     limited_replies = raw_replies[: max(0, count)]
@@ -862,23 +939,23 @@ def read_user(handle_or_url: str, timeout: int = 20) -> dict[str, Any]:
         try:
             d = fetch_json(url, timeout=timeout)
             u = d.get("user")
-            if isinstance(u, dict) and u.get("screen_name"):
+            if isinstance(u, dict) and _s(u.get("screen_name")):
                 return {
                     "ok": True,
                     "source": label,
                     "user": {
-                        "id": str(u.get("id") or ""),
-                        "name": u.get("name") or "",
-                        "screen_name": u.get("screen_name") or handle,
-                        "url": u.get("url") or f"https://x.com/{u.get('screen_name') or handle}",
-                        "description": (u.get("description") or "").strip(),
-                        "location": u.get("location") or "",
+                        "id": _id_str(u.get("id")),
+                        "name": _s(u.get("name")),
+                        "screen_name": _s(u.get("screen_name")) or handle,
+                        "url": _s(u.get("url")) or f"https://x.com/{_s(u.get('screen_name')) or handle}",
+                        "description": _s(u.get("description")).strip(),
+                        "location": _s(u.get("location")),
                         "followers": u.get("followers"),
                         "following": u.get("following"),
                         "tweets": u.get("tweets") if u.get("tweets") is not None else u.get("statuses"),
                         "likes": u.get("likes"),
-                        "joined": u.get("joined") or "",
-                        "website": ((u.get("website") or {}).get("url") if isinstance(u.get("website"), dict) else u.get("website")) or "",
+                        "joined": _s(u.get("joined")),
+                        "website": _s(_d(u.get("website")).get("url")) or _s(u.get("website")),
                     },
                 }
             errors.append(f"{label}: profil tidak ditemukan")
@@ -974,7 +1051,7 @@ def format_post_text(post: dict[str, Any]) -> str:
     poll = post.get("poll")
     if isinstance(poll, dict):
         lines.append("\n[Polling]")
-        for ch in poll.get("choices") or []:
+        for ch in _l(poll.get("choices")):
             pct = f" ({ch['percentage']}%)" if ch.get("percentage") is not None else ""
             votes = f" — {ch['votes']} suara" if ch.get("votes") is not None else ""
             lines.append(f"- {ch['label']}{pct}{votes}")
@@ -991,7 +1068,7 @@ def format_post_text(post: dict[str, Any]) -> str:
         if q.get("url"):
             lines.append(f"URL kutipan: {q['url']}")
 
-    for m in post.get("media") or []:
+    for m in _l(post.get("media")):
         alt = f" (alt: {m['alt']})" if m.get("alt") else ""
         lines.append(f"[Media {m.get('type', 'media')}]: {m.get('url')}{alt}")
 
@@ -1033,7 +1110,7 @@ def format_post_markdown(post: dict[str, Any]) -> str:
     poll = post.get("poll")
     if isinstance(poll, dict):
         lines.extend(["", "### Polling", ""])
-        for ch in poll.get("choices") or []:
+        for ch in _l(poll.get("choices")):
             pct = f" ({ch['percentage']}%)" if ch.get("percentage") is not None else ""
             lines.append(f"- {ch['label']}{pct}")
 
@@ -1046,7 +1123,7 @@ def format_post_markdown(post: dict[str, Any]) -> str:
         q_lines = "\n".join(f"> {ln}" for ln in (q.get("text") or "").splitlines())
         lines.extend(["", f"> **Mengutip @{q.get('author_handle', '?')}:**", q_lines])
 
-    media = post.get("media") or []
+    media = _l(post.get("media"))
     if media:
         lines.extend(["", "### Media", ""])
         for m in media:
@@ -1065,7 +1142,7 @@ def format_post_markdown(post: dict[str, Any]) -> str:
 def format_thread_text(thread_data: dict[str, Any]) -> str:
     """Format thread lengkap ke teks rapi."""
     a = thread_data.get("author") or {}
-    posts = thread_data.get("posts") or []
+    posts = _l(thread_data.get("posts"))
     lines = [
         f"THREAD oleh {a.get('name') or '-'} (@{a.get('screen_name') or '?'}) — {len(posts)} postingan",
         f"Akar   : {thread_data.get('root_url') or '-'}",
@@ -1084,7 +1161,7 @@ def format_thread_text(thread_data: dict[str, Any]) -> str:
         q = p.get("quote")
         if isinstance(q, dict):
             lines.append(f"    [Mengutip @{q.get('author_handle', '?')}]: {q.get('text', '')}")
-        for m in p.get("media") or []:
+        for m in _l(p.get("media")):
             lines.append(f"    [Media {m.get('type', 'media')}]: {m.get('url')}")
         if p.get("possibly_truncated"):
             lines.append(f"    [Peringatan]: {p.get('truncation_reason')}")
@@ -1094,7 +1171,7 @@ def format_thread_text(thread_data: dict[str, Any]) -> str:
 def format_thread_markdown(thread_data: dict[str, Any]) -> str:
     """Format thread lengkap ke Markdown."""
     a = thread_data.get("author") or {}
-    posts = thread_data.get("posts") or []
+    posts = _l(thread_data.get("posts"))
     lines = [
         f"# Thread oleh {a.get('name') or '-'} (@{a.get('screen_name') or '?'})",
         "",
@@ -1109,7 +1186,7 @@ def format_thread_markdown(thread_data: dict[str, Any]) -> str:
         q = p.get("quote")
         if isinstance(q, dict):
             lines.append(f"\n> **Mengutip @{q.get('author_handle', '?')}:** {q.get('text', '')}")
-        for m in p.get("media") or []:
+        for m in _l(p.get("media")):
             lines.append(f"\n- [{m.get('type', 'media')}]({m['url']})")
     return "\n".join(lines)
 
@@ -1120,7 +1197,7 @@ def format_replies_text(conv: dict[str, Any]) -> str:
     if conv.get("root"):
         lines.append("=== POSTINGAN AKAR ===")
         lines.append(format_post_text(conv["root"]))
-    replies = conv.get("replies") or []
+    replies = _l(conv.get("replies"))
     lines.append(f"\n=== BALASAN ({len(replies)} ditampilkan dari {conv.get('total_in_page', len(replies))} di halaman ini) ===")
     for idx, r in enumerate(replies, 1):
         a = r.get("author") or {}

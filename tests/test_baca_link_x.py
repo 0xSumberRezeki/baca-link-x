@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import tempfile
@@ -273,6 +274,135 @@ class TestCLI(unittest.TestCase):
         data = json.loads(out.getvalue())
         self.assertEqual(data["count"], 1)
         self.assertTrue(data["ok"])
+
+
+
+class _FakeResp:
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return False
+    def read(self, n=-1):
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+class _FakeOpener:
+    def __init__(self, resp=None, exc=None):
+        self._resp, self._exc = resp, exc
+    def open(self, req, timeout=None):
+        if self._exc:
+            raise self._exc
+        return self._resp
+
+
+class TestP0Security(unittest.TestCase):
+    def test_redirect_ditolak_semua(self) -> None:
+        handler = x_core._NoRedirectHandler()
+        for target in ("https://api.fxtwitter.com/x", "http://169.254.169.254/latest", "http://localhost:8080/"):
+            with self.subTest(target=target), self.assertRaises(x_core.FetchError) as ctx:
+                handler.redirect_request(None, None, 302, "Found", {}, target)
+            self.assertEqual(ctx.exception.code, "UNSAFE_REDIRECT")
+
+    def test_fetch_json_batas_byte(self) -> None:
+        opener = _FakeOpener(resp=_FakeResp([b'{"a": "', b"x" * 100, b'"}']))
+        with mock.patch.object(x_core, "MAX_BYTES", 32), mock.patch(
+            "urllib.request.build_opener", return_value=opener
+        ), self.assertRaises(x_core.FetchError) as ctx:
+            x_core.fetch_json("https://api.fxtwitter.com/x")
+        self.assertEqual(ctx.exception.code, "INVALID_RESPONSE")
+
+    def test_fetch_json_tenggat_total(self) -> None:
+        opener = _FakeOpener(resp=_FakeResp([b'{"a": 1}']))
+        ticks = iter([0.0, 100.0])
+        with mock.patch("urllib.request.build_opener", return_value=opener), mock.patch.object(
+            x_core.time, "monotonic", side_effect=lambda: next(ticks)
+        ), self.assertRaises(x_core.FetchError) as ctx:
+            x_core.fetch_json("https://api.fxtwitter.com/x", timeout=20)
+        self.assertEqual(ctx.exception.code, "NETWORK_ERROR")
+
+    def test_fetch_json_recursion_dan_http_exception_jadi_fetch_error(self) -> None:
+        nested = ("[" * 5000 + "]" * 5000).encode()
+        opener = _FakeOpener(resp=_FakeResp([nested]))
+        with mock.patch("urllib.request.build_opener", return_value=opener), self.assertRaises(
+            x_core.FetchError
+        ) as ctx:
+            x_core.fetch_json("https://api.fxtwitter.com/x")
+        self.assertEqual(ctx.exception.code, "INVALID_RESPONSE")
+
+        opener = _FakeOpener(exc=http.client.IncompleteRead(b""))
+        with mock.patch("urllib.request.build_opener", return_value=opener), self.assertRaises(
+            x_core.FetchError
+        ) as ctx:
+            x_core.fetch_json("https://api.fxtwitter.com/x")
+        self.assertEqual(ctx.exception.code, "NETWORK_ERROR")
+
+    def test_tipe_json_menyimpang_tidak_crash(self) -> None:
+        post = x_core.normalize_fx_post({
+            "id": 12345, "text": 42, "created_at": ["x"],
+            "author": {"name": 7, "screen_name": None},
+            "quote": {"id": {}, "text": 9, "author": {"name": 1, "screen_name": 2}},
+            "community_note": {"text": 5},
+            "article": {"title": 3, "preview_text": 4,
+                        "content": {"blocks": 5, "entityMap": {"0": {"value": "bukan-dict"}}}},
+            "media": {"all": [{"type": 1, "url": 2, "altText": 3}]},
+            "poll": {"choices": 7},
+            "raw_text": {"text": 8, "display_text_range": [0, 1]},
+        })
+        self.assertEqual(post["text"], "")
+        self.assertEqual(post["media"], [])
+
+        vx = x_core.normalize_vx_post({
+            "tweetID": "12345", "text": 1, "media_extended": 5,
+            "mediaURLs": "https://pbs.twimg.com/a.jpg",
+            "replyingToID": "../jahat",
+        })
+        self.assertEqual(vx["media"], [])  # string tidak dipecah per karakter
+        self.assertIsNone(vx["replying_to_status"])
+
+        syn = x_core.normalize_syndication_post(
+            {"id_str": 999, "text": 1, "photos": 3, "user": {"screen_name": 4}}, "12345"
+        )
+        self.assertEqual(syn["media"], [])
+
+        oem = x_core.normalize_oembed_post({"html": 5, "author_url": 6, "author_name": 7}, "alice", "12345")
+        self.assertEqual(oem["text"], "")
+
+    def test_thread_null_tidak_index_error(self) -> None:
+        def fake_fetch(url, timeout=20):
+            if "/2/thread/" in url:
+                return {"thread": [None, None]}
+            raise x_core.FetchError("NOT_FOUND", "404", status_code=404)
+        with mock.patch.object(x_core, "fetch_json", side_effect=fake_fetch), self.assertRaises(
+            x_core.FetchError
+        ) as ctx:
+            x_core.read_thread("https://x.com/alice/status/1234567890")
+        self.assertEqual(ctx.exception.code, "ALL_SOURCES_FAILED")
+
+    def test_chaining_id_tidak_valid_berhenti(self) -> None:
+        calls = []
+        def fake_fetch(url, timeout=20):
+            calls.append(url)
+            return {"thread": [{"id": "../jahat", "text": "P1",
+                                "author": {"name": "A", "screen_name": "a"}}]}
+        with mock.patch.object(x_core, "fetch_json", side_effect=fake_fetch):
+            res = x_core.read_thread("https://x.com/a/status/1234567890")
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_cli_json_catch_all(self) -> None:
+        out = io.StringIO()
+        with mock.patch.object(x_read, "read_post", side_effect=RuntimeError("boom")), redirect_stdout(out):
+            code = x_read.main(["https://x.com/a/status/1234567890", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())["error_code"], "INTERNAL_ERROR")
+
+        out = io.StringIO()
+        with mock.patch.object(x_thread, "read_thread", side_effect=RuntimeError("boom")), redirect_stdout(out):
+            code = x_thread.main(["https://x.com/a/status/1234567890", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())["error_code"], "INTERNAL_ERROR")
 
 
 if __name__ == "__main__":

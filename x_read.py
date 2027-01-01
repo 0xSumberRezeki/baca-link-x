@@ -181,6 +181,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except FetchError as exc:
         return _emit_error(exc, as_json=args.json)
+    except Exception as exc:  # catch-all: --json harus selalu JSON valid
+        return _emit_error(
+            FetchError("INTERNAL_ERROR", f"Galat internal: {type(exc).__name__}: {exc}"),
+            as_json=args.json,
+        )
 
 
 if __name__ == "__main__":
